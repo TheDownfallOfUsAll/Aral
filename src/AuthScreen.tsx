@@ -3,23 +3,25 @@ import './AuthScreen.css'
 
 type AuthUser = { id: number; name: string; email: string }
 type StudentSession = { id: number; name: string; grade: number; classroom: { id: number; name: string } }
+type StudentSignInPrefill = { joinCode: string; name: string; pin: string }
 type AuthMode = 'login' | 'register'
 
-export function AuthScreen({ onAuthenticated, onStudentAuthenticated, rememberedAccounts, connectionError = '', notice = '' }: {
+export function AuthScreen({ onAuthenticated, onStudentAuthenticated, rememberedAccounts, connectionError = '', notice = '', studentSignInPrefill = null }: {
   onAuthenticated: (user: AuthUser) => void
   onStudentAuthenticated: (student: StudentSession) => void
   rememberedAccounts: AuthUser[]
   connectionError?: string
   notice?: string
+  studentSignInPrefill?: StudentSignInPrefill | null
 }) {
   const [mode, setMode] = useState<AuthMode>('login')
-  const [studentLogin, setStudentLogin] = useState(false)
+  const [studentLogin, setStudentLogin] = useState(() => studentSignInPrefill !== null)
   const [name, setName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
-  const [joinCode, setJoinCode] = useState('')
-  const [studentName, setStudentName] = useState('')
-  const [studentPin, setStudentPin] = useState('')
+  const [joinCode, setJoinCode] = useState(studentSignInPrefill?.joinCode ?? '')
+  const [studentName, setStudentName] = useState(studentSignInPrefill?.name ?? '')
+  const [studentPin, setStudentPin] = useState(studentSignInPrefill?.pin ?? '')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
 

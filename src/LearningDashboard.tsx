@@ -3,6 +3,7 @@ import { CubeModel } from './CubeModel'
 import { PhilippinesClock } from './PhilippinesClock'
 
 type AuthUser = { id: number; name: string; email: string }
+type StudentSignInPrefill = { joinCode: string; name: string; pin: string }
 type Student = {
   id: number
   name: string
@@ -85,11 +86,12 @@ const friendlyDate = (timestamp: number) => new Intl.DateTimeFormat(undefined, {
 }).format(timestamp)
 const currentTimestamp = () => Date.now()
 
-export function LearningDashboard({ user, onUserUpdated, onSwitchAccount, onSignOut }: {
+export function LearningDashboard({ user, onUserUpdated, onSwitchAccount, onSignOut, onStudentSignIn }: {
   user: AuthUser
   onUserUpdated: (user: AuthUser) => void
   onSwitchAccount: () => void
   onSignOut: () => void
+  onStudentSignIn: (credentials: StudentSignInPrefill) => void
 }) {
   const [page, setPage] = useState<Page>('Overview')
   const [classroomName, setClassroomName] = useState('My classroom')
@@ -105,6 +107,7 @@ export function LearningDashboard({ user, onUserUpdated, onSwitchAccount, onSign
   const [studentPin, setStudentPin] = useState('')
   const [classroomGuides, setClassroomGuides] = useState<{ id: string; title: string; topic: string; guide: string; workedExample: string; answer: number }[]>([])
   const [addedStudentMessage, setAddedStudentMessage] = useState('')
+  const [addedStudentSignIn, setAddedStudentSignIn] = useState<StudentSignInPrefill | null>(null)
   const studentNameInput = useRef<HTMLInputElement>(null)
   const [search, setSearch] = useState('')
   const [savingStudent, setSavingStudent] = useState(false)
@@ -195,6 +198,10 @@ export function LearningDashboard({ user, onUserUpdated, onSwitchAccount, onSign
   const selectedStudent = students.find(({ id }) => id === selectedStudentId) ?? null
   const activeQuestion = practiceQuestions[questionIndex]
   const unreadCount = notifications.filter(({ read_at }) => read_at === null).length
+  const clearAddedStudentMessage = () => {
+    setAddedStudentMessage('')
+    setAddedStudentSignIn(null)
+  }
 
   const addStudent = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -207,7 +214,8 @@ export function LearningDashboard({ user, onUserUpdated, onSwitchAccount, onSign
       setSelectedStudentId(createdStudent.id)
       setStudentName('')
       setStudentPin('')
-      setAddedStudentMessage(`${createdStudent.name} was added. Student sign-in: code ${classroomJoinCode}, name ${createdStudent.name}, PIN ${studentPin}. Share these details privately; the PIN can’t be retrieved later.`)
+      setAddedStudentMessage(`${createdStudent.name} was added successfully.`)
+      setAddedStudentSignIn({ joinCode: classroomJoinCode, name: createdStudent.name, pin: studentPin })
       setPage('My students')
       setRefresh((value) => value + 1)
     } catch (reason) {
@@ -302,6 +310,7 @@ export function LearningDashboard({ user, onUserUpdated, onSwitchAccount, onSign
       await api(`/api/learning/students/${student.id}`, { method: 'DELETE' })
       setStudents((current) => current.filter(({ id }) => id !== student.id))
       setSelectedStudentId((current) => current === student.id ? null : current)
+      clearAddedStudentMessage()
       setRefresh((value) => value + 1)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'The student could not be removed.')
@@ -318,6 +327,7 @@ export function LearningDashboard({ user, onUserUpdated, onSwitchAccount, onSign
     try {
       await api(`/api/learning/students/${student.id}/pin`, jsonOptions('PUT', { pin }))
       setAddedStudentMessage(`${student.name}’s PIN was reset. Share the new PIN privately.`)
+      setAddedStudentSignIn(null)
       setError('')
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'The student PIN could not be reset.')
@@ -348,11 +358,10 @@ export function LearningDashboard({ user, onUserUpdated, onSwitchAccount, onSign
       <form className="journey-add-form" onSubmit={addStudent}>
         <label htmlFor="first-student-name">Student name</label>
         <div>
-          <input ref={studentNameInput} id="first-student-name" autoComplete="off" maxLength={80} minLength={1} required value={studentName} onChange={(event) => setStudentName(event.target.value)} placeholder="Enter a student's name" />
-          <input aria-label="Set student PIN" inputMode="numeric" minLength={4} maxLength={8} required value={studentPin} onChange={(event) => setStudentPin(event.target.value.replace(/\D/g, '').slice(0, 8))} placeholder="Set 4–8 digit PIN" />
+          <input ref={studentNameInput} id="first-student-name" autoComplete="off" maxLength={80} minLength={1} required value={studentName} onChange={(event) => { setStudentName(event.target.value); clearAddedStudentMessage() }} placeholder="Enter a student's name" />
+          <input aria-label="Set student PIN" inputMode="numeric" minLength={4} maxLength={8} required value={studentPin} onChange={(event) => { setStudentPin(event.target.value.replace(/\D/g, '').slice(0, 8)); clearAddedStudentMessage() }} placeholder="Set 4–8 digit PIN" />
           <button className="primary-button" type="submit" disabled={savingStudent}>{savingStudent ? 'Adding…' : 'Add student'}</button>
         </div>
-        {addedStudentMessage && <p className="teacher-success" role="status">{addedStudentMessage}</p>}
       </form>
     </section>
   )
@@ -402,8 +411,14 @@ export function LearningDashboard({ user, onUserUpdated, onSwitchAccount, onSign
       <section className="page-heading"><div><div className="eyebrow">YOUR LEARNING CREW</div><h1>My students</h1><p>Student profiles belong to your classroom and start with no progress.</p></div></section>
       <form className="journey-add-form" onSubmit={addStudent}>
         <label htmlFor="student-name">Add a student</label>
-        <div><input ref={studentNameInput} id="student-name" autoComplete="off" maxLength={80} minLength={1} required value={studentName} onChange={(event) => { setStudentName(event.target.value); setAddedStudentMessage('') }} placeholder="Enter a student's name" /><input aria-label="Set student PIN" inputMode="numeric" minLength={4} maxLength={8} required value={studentPin} onChange={(event) => setStudentPin(event.target.value.replace(/\D/g, '').slice(0, 8))} placeholder="Set 4–8 digit PIN" /><button className="primary-button" type="submit" disabled={savingStudent}>{savingStudent ? 'Adding…' : 'Add student'}</button><button className="text-button" type="button" disabled={savingStudent} onClick={() => { setStudentName(''); setStudentPin(''); setAddedStudentMessage(''); setError(''); setPage('Classroom') }}>Cancel</button></div>
-        {addedStudentMessage && <p className="teacher-success" role="status">{addedStudentMessage}</p>}
+        <div><input ref={studentNameInput} id="student-name" autoComplete="off" maxLength={80} minLength={1} required value={studentName} onChange={(event) => { setStudentName(event.target.value); clearAddedStudentMessage() }} placeholder="Enter a student's name" /><input aria-label="Set student PIN" inputMode="numeric" minLength={4} maxLength={8} required value={studentPin} onChange={(event) => { setStudentPin(event.target.value.replace(/\D/g, '').slice(0, 8)); clearAddedStudentMessage() }} placeholder="Set 4–8 digit PIN" /><button className="primary-button" type="submit" disabled={savingStudent}>{savingStudent ? 'Adding…' : 'Add student'}</button><button className="text-button" type="button" disabled={savingStudent} onClick={() => { setStudentName(''); setStudentPin(''); clearAddedStudentMessage(); setError(''); setPage('Classroom') }}>Cancel</button></div>
+        {addedStudentMessage && <div className="teacher-success" role="status">
+          <p>{addedStudentMessage}</p>
+          {addedStudentSignIn && <>
+            <p>Student sign-in details: classroom code <b>{addedStudentSignIn.joinCode}</b>, name <b>{addedStudentSignIn.name}</b>, PIN <b>{addedStudentSignIn.pin}</b>. Share the PIN privately.</p>
+            <button className="primary-button" type="button" onClick={() => onStudentSignIn(addedStudentSignIn)}>Continue to student sign-in</button>
+          </>}
+        </div>}
       </form>
       <section className="student-table panel">
         <div className="table-toolbar"><h2>Student overview <span>{students.length}</span></h2><div className="table-search"><input aria-label="Search students" placeholder="Find a student" value={search} onChange={(event) => setSearch(event.target.value)} /></div></div>

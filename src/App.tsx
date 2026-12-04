@@ -9,6 +9,7 @@ import './DesignRefresh.css'
 
 type AuthUser = { id: number; name: string; email: string }
 type StudentSession = { id: number; name: string; grade: number; classroom: { id: number; name: string } }
+type StudentSignInPrefill = { joinCode: string; name: string; pin: string }
 const rememberedAccountsKey = 'arallink.rememberedAccounts'
 
 const readRememberedAccounts = (): AuthUser[] => {
@@ -40,6 +41,7 @@ function App() {
   const [checkingSession, setCheckingSession] = useState(true)
   const [connectionError, setConnectionError] = useState('')
   const [authNotice, setAuthNotice] = useState('')
+  const [studentSignInPrefill, setStudentSignInPrefill] = useState<StudentSignInPrefill | null>(null)
   const [rememberedAccounts, setRememberedAccounts] = useState<AuthUser[]>(readRememberedAccounts)
 
   useEffect(() => {
@@ -81,6 +83,7 @@ function App() {
       const response = await fetch('/api/logout', { method: 'POST' })
       if (!response.ok) throw new Error('Sign out failed.')
       setAuthNotice('')
+      setStudentSignInPrefill(null)
       setUser(null)
     } catch {
       window.alert('Unable to sign out right now. Please check that the app server is running.')
@@ -102,15 +105,29 @@ function App() {
       const response = await fetch('/api/logout', { method: 'POST' })
       if (!response.ok) throw new Error('Account switch failed.')
       setAuthNotice('You’re signed out. Sign in with another teacher account or create a new one.')
+      setStudentSignInPrefill(null)
       setUser(null)
     } catch {
       window.alert('Unable to switch accounts right now. Please check that the app server is running.')
     }
   }
 
+  const continueAsStudent = async (credentials: StudentSignInPrefill) => {
+    try {
+      const response = await fetch('/api/logout', { method: 'POST' })
+      if (!response.ok) throw new Error('Teacher sign out failed.')
+      setAuthNotice('')
+      setStudentSignInPrefill(credentials)
+      setUser(null)
+    } catch {
+      window.alert('Unable to open student sign-in right now. Please check that the app server is running.')
+    }
+  }
+
   const authenticate = (authenticatedUser: AuthUser) => {
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' })
     void fetch('/api/student/logout', { method: 'POST' })
+    setStudentSignInPrefill(null)
     setAuthNotice('')
     setRememberedAccounts((accounts) => addRememberedAccount(accounts, authenticatedUser))
     setUser(authenticatedUser)
@@ -119,6 +136,7 @@ function App() {
   const authenticateStudent = (authenticatedStudent: StudentSession) => {
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' })
     void fetch('/api/logout', { method: 'POST' })
+    setStudentSignInPrefill(null)
     setStudent(authenticatedStudent)
   }
 
@@ -130,8 +148,8 @@ function App() {
   if (window.location.pathname === '/management') return <ManagementDashboard />
   if (checkingSession) return <main className="auth-loading" aria-label="Loading your account"><span /></main>
   if (student) return <StudentDashboard student={student} onSignOut={signOutStudent} />
-  if (user) return <LearningDashboard user={user} onUserUpdated={updateUser} onSwitchAccount={switchAccount} onSignOut={signOut} />
-  return <AuthScreen onAuthenticated={authenticate} onStudentAuthenticated={authenticateStudent} rememberedAccounts={rememberedAccounts} connectionError={connectionError} notice={authNotice} />
+  if (user) return <LearningDashboard user={user} onUserUpdated={updateUser} onSwitchAccount={switchAccount} onSignOut={signOut} onStudentSignIn={continueAsStudent} />
+  return <AuthScreen onAuthenticated={authenticate} onStudentAuthenticated={authenticateStudent} rememberedAccounts={rememberedAccounts} connectionError={connectionError} notice={authNotice} studentSignInPrefill={studentSignInPrefill} />
 }
 
 export default App

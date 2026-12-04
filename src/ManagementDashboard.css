@@ -822,6 +822,12 @@
   color: #557a59;
 }
 
+.management-alert.warning {
+  border-color: #ead9a8;
+  background: #fff9e8;
+  color: #80621f;
+}
+
 .management-form .management-alert {
   margin: 0;
 }

@@ -8,7 +8,7 @@ export default defineConfig({
     proxy: {
       '/api': 'http://127.0.0.1:3001',
       '/spring-api': {
-        target: process.env.VITE_SPRING_API_TARGET ?? 'http://127.0.0.1:8081',
+        target: process.env.VITE_SPRING_API_TARGET ?? 'http://127.0.0.1:8080',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/spring-api/, '/api'),
       },
@@ -18,7 +18,7 @@ export default defineConfig({
     proxy: {
       '/api': 'http://127.0.0.1:3001',
       '/spring-api': {
-        target: process.env.VITE_SPRING_API_TARGET ?? 'http://127.0.0.1:8081',
+        target: process.env.VITE_SPRING_API_TARGET ?? 'http://127.0.0.1:8080',
         changeOrigin: true,
         rewrite: (path) => path.replace(/^\/spring-api/, '/api'),
       },

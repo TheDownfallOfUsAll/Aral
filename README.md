@@ -151,12 +151,15 @@ coursework API. Those records use the Spring Boot SQLite database and are not
 AralLink sign-in accounts or the login classroom used by the student roster.
 
 During Vite development, `/spring-api` is proxied to the Spring Boot API at
-`http://127.0.0.1:8081` by default, keeping the existing Node `/api` routes
-unchanged. If Spring Boot is running on another port, set the target before
-starting Vite. For example, to use port 8080:
+`http://127.0.0.1:8080` by default, matching the Spring Boot backend's
+configured port and keeping the existing Node `/api` routes unchanged. The
+Node-backed student roster remains available if Spring Boot is offline; the
+Teachers and Classrooms directories require Spring Boot. Run both servers to
+use every management section. If Spring Boot is running on another port, set
+the target before starting Vite. For example, to use port 8081:
 
 ```powershell
-$env:VITE_SPRING_API_TARGET = "http://127.0.0.1:8080"
+$env:VITE_SPRING_API_TARGET = "http://127.0.0.1:8081"
 npm run dev
 ```
 

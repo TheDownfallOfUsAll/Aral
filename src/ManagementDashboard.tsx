@@ -63,6 +63,9 @@ async function requestJson<T>(url: string, init?: RequestInit, service: 'Spring 
   if (response.status === 204) return undefined as T
   const body: unknown = await response.json().catch(() => null)
   if (!response.ok) {
+    if (service === 'Spring Boot' && response.status === 502) {
+      throw new Error('Cannot reach Spring Boot at the configured port (default 8080). Start the backend and try again.')
+    }
     const message = body !== null && typeof body === 'object'
       ? 'message' in body && typeof body.message === 'string'
         ? body.message
@@ -83,22 +86,54 @@ const appApiRequest = <T,>(path: string, init?: RequestInit) =>
 
 async function fetchManagementData() {
   const { user } = await appApiRequest<{ user: TeacherAccount | null }>('/api/me')
-  if (!user) return { currentTeacher: null, loginClassroom: null, teachers: [], classrooms: [], students: [] }
+  if (!user) {
+    return {
+      currentTeacher: null,
+      loginClassroom: null,
+      teachers: [],
+      classrooms: [],
+      students: [],
+      springApiAvailable: true,
+      loadError: '',
+      springApiError: '',
+    }
+  }
 
-  const [teachers, classrooms, classroomData] = await Promise.all([
-    springApiRequest<Teacher[]>('/teachers'),
-    springApiRequest<Classroom[]>('/classrooms'),
+  const [classroomResult, springResult] = await Promise.allSettled([
     appApiRequest<{ classroom: LoginClassroom; students: Omit<Student, 'classroom'>[] }>('/api/learning/classroom'),
+    Promise.all([
+      springApiRequest<Teacher[]>('/teachers'),
+      springApiRequest<Classroom[]>('/classrooms'),
+    ]),
   ])
-  return {
-    currentTeacher: user,
-    loginClassroom: classroomData.classroom,
-    teachers,
-    classrooms,
-    students: classroomData.students.map((student) => ({
+  const classroomData = classroomResult.status === 'fulfilled' ? classroomResult.value : null
+  const teachers = springResult.status === 'fulfilled' ? springResult.value[0] : []
+  const classrooms = springResult.status === 'fulfilled' ? springResult.value[1] : []
+  const loginClassroom = classroomData?.classroom ?? null
+  const students = classroomData
+    ? classroomData.students.map((student) => ({
       ...student,
       classroom: { id: classroomData.classroom.id, name: classroomData.classroom.name },
-    })),
+    }))
+    : []
+  let loadError = ''
+  let springApiError = ''
+  if (classroomResult.status === 'rejected') {
+    loadError = `Student records could not be loaded: ${classroomResult.reason instanceof Error ? classroomResult.reason.message : 'Please try again.'}`
+  }
+  if (springResult.status === 'rejected') {
+    springApiError = springResult.reason instanceof Error ? springResult.reason.message : 'Cannot reach Spring Boot. Start the backend and try again.'
+  }
+
+  return {
+    currentTeacher: user,
+    loginClassroom,
+    teachers,
+    classrooms,
+    students,
+    springApiAvailable: springResult.status === 'fulfilled',
+    loadError,
+    springApiError,
   }
 }
 
@@ -121,6 +156,8 @@ export function ManagementDashboard() {
   const [students, setStudents] = useState<Student[]>([])
   const [currentTeacher, setCurrentTeacher] = useState<TeacherAccount | null>(null)
   const [loginClassroom, setLoginClassroom] = useState<LoginClassroom | null>(null)
+  const [springApiAvailable, setSpringApiAvailable] = useState(true)
+  const [springApiError, setSpringApiError] = useState('')
   const [activeForm, setActiveForm] = useState<ActiveForm>(null)
   const [formValues, setFormValues] = useState<FormValues>(emptyForm)
   const [now, setNow] = useState(() => new Date())
@@ -133,6 +170,7 @@ export function ManagementDashboard() {
   const loadData = async () => {
     setLoading(true)
     setError('')
+    setSpringApiError('')
     try {
       const data = await fetchManagementData()
       setCurrentTeacher(data.currentTeacher)
@@ -140,6 +178,9 @@ export function ManagementDashboard() {
       setTeachers(data.teachers)
       setClassrooms(data.classrooms)
       setStudents(data.students)
+      setSpringApiAvailable(data.springApiAvailable)
+      setError(data.loadError)
+      setSpringApiError(data.springApiError)
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Could not load records.')
     } finally {
@@ -155,6 +196,9 @@ export function ManagementDashboard() {
         setTeachers(data.teachers)
         setClassrooms(data.classrooms)
         setStudents(data.students)
+        setSpringApiAvailable(data.springApiAvailable)
+        setError(data.loadError)
+        setSpringApiError(data.springApiError)
       })
       .catch((loadError: unknown) => {
         setError(loadError instanceof Error ? loadError.message : 'Could not load records.')
@@ -346,8 +390,8 @@ export function ManagementDashboard() {
               aria-current={view === section ? 'page' : undefined}
             >
               <span aria-hidden="true">{icon}</span>{label}
-              {section === 'teacher' && <small>{teachers.length}</small>}
-              {section === 'classroom' && <small>{classrooms.length}</small>}
+              {section === 'teacher' && <small>{springApiAvailable ? teachers.length : '—'}</small>}
+              {section === 'classroom' && <small>{springApiAvailable ? classrooms.length : '—'}</small>}
               {section === 'student' && <small>{students.length}</small>}
             </button>
           ))}
@@ -380,6 +424,7 @@ export function ManagementDashboard() {
           </section>
 
           {error && <div className="management-alert error" role="alert">{error}</div>}
+          {springApiError && <div className="management-alert warning" role="status">{springApiError} Teacher and classroom directories use Spring Boot; student profiles use the separate AralLink API.</div>}
           {notice && <div className="management-alert success" role="status">{notice}</div>}
 
           {view === 'overview' ? (
@@ -405,8 +450,8 @@ export function ManagementDashboard() {
               {loginClassroom && <ClassroomAccessCard classroom={loginClassroom} />}
 
               <section className="management-stat-grid" aria-label="Classroom totals">
-                <article className="management-stat-card teacher-stat"><span className="management-stat-icon">♙</span><small>TEACHERS</small><strong>{loading ? '—' : teachers.length}</strong><p>Classroom guides</p></article>
-                <article className="management-stat-card classroom-stat"><span className="management-stat-icon">▤</span><small>CLASSROOMS</small><strong>{loading ? '—' : classrooms.length}</strong><p>Learning spaces</p></article>
+                <article className="management-stat-card teacher-stat"><span className="management-stat-icon">♙</span><small>TEACHERS</small><strong>{loading || !springApiAvailable ? '—' : teachers.length}</strong><p>Classroom guides</p></article>
+                <article className="management-stat-card classroom-stat"><span className="management-stat-icon">▤</span><small>CLASSROOMS</small><strong>{loading || !springApiAvailable ? '—' : classrooms.length}</strong><p>Learning spaces</p></article>
                 <article className="management-stat-card student-stat"><span className="management-stat-icon">♧</span><small>STUDENTS</small><strong>{loading ? '—' : students.length}</strong><p>Curious learners</p></article>
               </section>
 
@@ -422,17 +467,21 @@ export function ManagementDashboard() {
             <section className="management-panel entity-panel">
               <div className="management-panel-heading">
                 <div><span className="management-eyebrow">RECORDS</span><h2>{view === 'teacher' ? 'Teacher directory' : view === 'classroom' ? 'Classroom directory' : 'Student roster'}</h2></div>
-                <button className="management-primary" type="button" onClick={() => openForm(view)}>＋ Add {view}</button>
+                <button className="management-primary" type="button" disabled={view !== 'student' && !springApiAvailable} onClick={() => openForm(view)}>＋ Add {view}</button>
               </div>
-              {view === 'teacher' && <TeacherTable teachers={teachers} loading={loading} onEdit={(teacher) => openForm('teacher', teacher)} onDelete={(teacher) => void deleteRecord('teacher', teacher.id, teacher.name)} />}
-              {view === 'classroom' && <ClassroomTable classrooms={classrooms} loading={loading} onEdit={(classroom) => openForm('classroom', classroom)} onDelete={(classroom) => void deleteRecord('classroom', classroom.id, classroom.name)} />}
+              {view === 'teacher' && (springApiAvailable
+              ? <TeacherTable teachers={teachers} loading={loading} onEdit={(teacher) => openForm('teacher', teacher)} onDelete={(teacher) => void deleteRecord('teacher', teacher.id, teacher.name)} />
+              : <SpringBootUnavailable />)}
+              {view === 'classroom' && (springApiAvailable
+              ? <ClassroomTable classrooms={classrooms} loading={loading} onEdit={(classroom) => openForm('classroom', classroom)} onDelete={(classroom) => void deleteRecord('classroom', classroom.id, classroom.name)} />
+              : <SpringBootUnavailable />)}
               {view === 'student' && loginClassroom && <ClassroomAccessCard classroom={loginClassroom} />}
               {view === 'student' && <StudentTable students={students} loading={loading} onEdit={(student) => openForm('student', student)} onDelete={(student) => void deleteRecord('student', student.id, student.name)} />}
             </section>
           )}
 
           {loading && <p className="management-loading" role="status">Loading your records…</p>}
-          {!loading && !error && <button className="management-refresh" type="button" onClick={() => void loadData()}>Refresh records</button>}
+          {!loading && currentTeacher && <button className="management-refresh" type="button" onClick={() => void loadData()}>Refresh records</button>}
         </div>
       </section>
 
@@ -517,6 +566,14 @@ function ClassroomAccessCard({ classroom }: { classroom: LoginClassroom }) {
       {copyError && <small className="management-copy-error" role="status">{copyError}</small>}
     </section>
   )
+}
+
+function SpringBootUnavailable() {
+  return <div className="management-empty" role="status">
+    <span aria-hidden="true">!</span>
+    <b>Spring Boot records are unavailable</b>
+    <p>Start the backend with <code>mvn -f backend\pom.xml spring-boot:run</code>, then refresh records.</p>
+  </div>
 }
 
 function EmptyTable({ label, loading }: { label: string; loading: boolean }) {
