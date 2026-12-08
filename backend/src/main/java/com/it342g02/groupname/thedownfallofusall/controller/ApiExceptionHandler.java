@@ -1,6 +1,7 @@
 package com.it342g02.groupname.thedownfallofusall.controller;
 
 import com.it342g02.groupname.thedownfallofusall.service.DuplicateResourceException;
+import com.it342g02.groupname.thedownfallofusall.service.ResourceInUseException;
 import com.it342g02.groupname.thedownfallofusall.service.ResourceNotFoundException;
 import java.time.Instant;
 import org.slf4j.Logger;
@@ -22,11 +23,15 @@ public class ApiExceptionHandler {
         return error(HttpStatus.NOT_FOUND, exception.getMessage());
     }
 
-    @ExceptionHandler({DuplicateResourceException.class, DataIntegrityViolationException.class})
+    @ExceptionHandler({
+        DuplicateResourceException.class,
+        ResourceInUseException.class,
+        DataIntegrityViolationException.class
+    })
     public ResponseEntity<ApiError> handleConflict(Exception exception) {
-        String message = exception instanceof DuplicateResourceException
-                ? exception.getMessage()
-                : "The request conflicts with an existing record or relationship.";
+        String message = exception instanceof DataIntegrityViolationException
+                ? "The request conflicts with an existing record or relationship."
+                : exception.getMessage();
         return error(HttpStatus.CONFLICT, message);
     }
 

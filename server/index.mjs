@@ -8,7 +8,7 @@ import {
   timingSafeEqual,
 } from 'node:crypto'
 import { createReadStream, mkdirSync } from 'node:fs'
-import { extname, join, normalize, resolve } from 'node:path'
+import { extname, join, normalize, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ensureLearningSchema, handleLearningApi, handleStudentApi, handleStudentLogin } from './learning-api.mjs'
 
@@ -327,7 +327,7 @@ const serveStatic = (request, response, url) => {
   }
   const relativePath = normalize(requested).replace(/^([/\\]|(\.\.[/\\])+)/, '')
   let filePath = resolve(buildDirectory, relativePath || 'index.html')
-  if (!filePath.startsWith(`${buildDirectory}\\`) && filePath !== buildDirectory) {
+  if (!filePath.startsWith(`${buildDirectory}${sep}`) && filePath !== buildDirectory) {
     response.writeHead(403)
     response.end()
     return

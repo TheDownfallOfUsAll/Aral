@@ -3,10 +3,15 @@ package com.it342g02.groupname.thedownfallofusall.service;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.it342g02.groupname.thedownfallofusall.entity.TeacherEntity;
+import com.it342g02.groupname.thedownfallofusall.repository.ClassroomRepository;
+import com.it342g02.groupname.thedownfallofusall.repository.StudentRepository;
 import com.it342g02.groupname.thedownfallofusall.repository.TeacherRepository;
 import java.util.Optional;
 import org.junit.jupiter.api.Test;
@@ -22,6 +27,12 @@ class TeacherServiceTest {
 
     @Mock
     private PasswordHasher passwordHasher;
+
+    @Mock
+    private ClassroomRepository classroomRepository;
+
+    @Mock
+    private StudentRepository studentRepository;
 
     @InjectMocks
     private TeacherService teacherService;
@@ -59,12 +70,42 @@ class TeacherServiceTest {
         assertThrows(ResourceNotFoundException.class, () -> teacherService.findById(404));
     }
 
+    private TeacherEntity teacher() {
+        return new TeacherEntity("Ms. Cruz", "cruz@example.com", new byte[]{1}, new byte[]{2});
+    }
+
     @Test
-    void deletesExistingTeacher() {
-        when(teacherRepository.existsById(1)).thenReturn(true);
+    void deletesTeacherWithoutClassroom() {
+        when(teacherRepository.findById(1)).thenReturn(Optional.of(teacher()));
+        when(classroomRepository.existsByOwner_Id(1)).thenReturn(false);
 
         teacherService.delete(1);
 
         verify(teacherRepository).deleteById(1);
+    }
+
+    @Test
+    void refusesToDeleteTeacherWhoseClassroomHasStudents() {
+        when(teacherRepository.findById(1)).thenReturn(Optional.of(teacher()));
+        when(classroomRepository.existsByOwner_Id(1)).thenReturn(true);
+        when(studentRepository.countByClassroom_Owner_Id(1)).thenReturn(4L);
+
+        ResourceInUseException error = assertThrows(ResourceInUseException.class, () -> teacherService.delete(1));
+
+        assertTrue(error.getMessage().contains("4 enrolled students"));
+        assertTrue(error.getMessage().contains("Remove the students first"));
+        verify(teacherRepository, never()).deleteById(anyInt());
+    }
+
+    @Test
+    void refusesToDeleteTeacherWhoseClassroomIsEmpty() {
+        when(teacherRepository.findById(1)).thenReturn(Optional.of(teacher()));
+        when(classroomRepository.existsByOwner_Id(1)).thenReturn(true);
+        when(studentRepository.countByClassroom_Owner_Id(1)).thenReturn(0L);
+
+        ResourceInUseException error = assertThrows(ResourceInUseException.class, () -> teacherService.delete(1));
+
+        assertTrue(error.getMessage().contains("Remove the classroom first"));
+        verify(teacherRepository, never()).deleteById(anyInt());
     }
 }
