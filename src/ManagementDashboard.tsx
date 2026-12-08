@@ -12,7 +12,6 @@ type Classroom = {
   owner: { id: number; name: string; email: string }
 }
 type LoginClassroom = { id: number; name: string; grade: number; joinCode: string }
-type StudentSignInCredentials = { joinCode: string; name: string; pin: string }
 type Student = {
   id: number
   name: string
@@ -64,9 +63,6 @@ async function requestJson<T>(url: string, init?: RequestInit, service: 'Spring 
   if (response.status === 204) return undefined as T
   const body: unknown = await response.json().catch(() => null)
   if (!response.ok) {
-    if (service === 'Spring Boot' && response.status === 502) {
-      throw new Error('Cannot reach Spring Boot at the configured port (default 8080). Start the backend and try again.')
-    }
     const message = body !== null && typeof body === 'object'
       ? 'message' in body && typeof body.message === 'string'
         ? body.message
@@ -85,56 +81,71 @@ const springApiRequest = <T,>(path: string, init?: RequestInit) =>
 const appApiRequest = <T,>(path: string, init?: RequestInit) =>
   requestJson<T>(path, init, 'AralLink')
 
+// Teachers and classrooms come from the Spring Boot API, but students (and their sign-in) live in the AralLink
+// server. They are loaded separately so the student roster still shows when Spring Boot is not running.
+async function settle<T>(request: Promise<T>): Promise<{ value: T; error: '' } | { value: null; error: string }> {
+  try {
+    return { value: await request, error: '' }
+  } catch (requestError) {
+    return { value: null, error: requestError instanceof Error ? requestError.message : 'The request failed.' }
+  }
+}
+
+// Explains why a teacher or classroom cannot be deleted yet. Spring Boot enforces the same rules on the server;
+// checking here as well covers students that are stored with the AralLink server instead of Spring.
+function deleteBlockReason(
+  type: EntityType,
+  id: number,
+  data: { teachers: Teacher[]; classrooms: Classroom[]; students: Student[]; currentTeacher: TeacherAccount | null },
+): string {
+  const plural = (count: number) => `${count} student${count === 1 ? ' is' : 's are'}`
+  const ownEmail = data.currentTeacher?.email.toLowerCase()
+  if (type === 'classroom') {
+    const classroom = data.classrooms.find((item) => item.id === id)
+    if (!classroom) return ''
+    const enrolled = classroom.owner.email.toLowerCase() === ownEmail ? data.students.length : 0
+    if (enrolled > 0) {
+      return `Cannot delete the classroom "${classroom.name}": ${plural(enrolled)} still enrolled and it is assigned to ${classroom.owner.name}. Remove the students first, then delete the classroom.`
+    }
+  }
+  if (type === 'teacher') {
+    const teacher = data.teachers.find((item) => item.id === id)
+    if (!teacher) return ''
+    const classroom = data.classrooms.find((item) => item.owner.id === id)
+    if (!classroom) return ''
+    const enrolled = teacher.email.toLowerCase() === ownEmail ? data.students.length : 0
+    if (enrolled > 0) {
+      return `Cannot delete ${teacher.name}: this teacher is assigned to the classroom "${classroom.name}" with ${enrolled} enrolled student${enrolled === 1 ? '' : 's'}. Remove the students first, then the classroom, then the teacher.`
+    }
+    return `Cannot delete ${teacher.name}: this teacher is still assigned to the classroom "${classroom.name}". Remove the classroom first, then the teacher.`
+  }
+  return ''
+}
+
 async function fetchManagementData() {
   const { user } = await appApiRequest<{ user: TeacherAccount | null }>('/api/me')
   if (!user) {
-    return {
-      currentTeacher: null,
-      loginClassroom: null,
-      teachers: [],
-      classrooms: [],
-      students: [],
-      springApiAvailable: true,
-      loadError: '',
-      springApiError: '',
-    }
+    return { currentTeacher: null, loginClassroom: null, teachers: [] as Teacher[], classrooms: [] as Classroom[], students: [] as Student[], springWarning: '' }
   }
 
-  const [classroomResult, springResult] = await Promise.allSettled([
+  const [classroomData, teachersResult, classroomsResult] = await Promise.all([
     appApiRequest<{ classroom: LoginClassroom; students: Omit<Student, 'classroom'>[] }>('/api/learning/classroom'),
-    Promise.all([
-      springApiRequest<Teacher[]>('/teachers'),
-      springApiRequest<Classroom[]>('/classrooms'),
-    ]),
+    settle(springApiRequest<Teacher[]>('/teachers')),
+    settle(springApiRequest<Classroom[]>('/classrooms')),
   ])
-  const classroomData = classroomResult.status === 'fulfilled' ? classroomResult.value : null
-  const teachers = springResult.status === 'fulfilled' ? springResult.value[0] : []
-  const classrooms = springResult.status === 'fulfilled' ? springResult.value[1] : []
-  const loginClassroom = classroomData?.classroom ?? null
-  const students = classroomData
-    ? classroomData.students.map((student) => ({
-      ...student,
-      classroom: { id: classroomData.classroom.id, name: classroomData.classroom.name },
-    }))
-    : []
-  let loadError = ''
-  let springApiError = ''
-  if (classroomResult.status === 'rejected') {
-    loadError = `Student records could not be loaded: ${classroomResult.reason instanceof Error ? classroomResult.reason.message : 'Please try again.'}`
-  }
-  if (springResult.status === 'rejected') {
-    springApiError = springResult.reason instanceof Error ? springResult.reason.message : 'Cannot reach Spring Boot. Start the backend and try again.'
-  }
-
+  const springError = teachersResult.error || classroomsResult.error
   return {
     currentTeacher: user,
-    loginClassroom,
-    teachers,
-    classrooms,
-    students,
-    springApiAvailable: springResult.status === 'fulfilled',
-    loadError,
-    springApiError,
+    loginClassroom: classroomData.classroom,
+    teachers: teachersResult.value ?? [],
+    classrooms: classroomsResult.value ?? [],
+    students: classroomData.students.map((student) => ({
+      ...student,
+      classroom: { id: classroomData.classroom.id, name: classroomData.classroom.name },
+    })),
+    springWarning: springError
+      ? `Teachers and classrooms could not be loaded from the Spring Boot API (${springError}) This app expects it on port 8081 unless VITE_SPRING_API_TARGET points elsewhere. Your students are not affected: they are saved with the AralLink server, and their classroom code and PIN still work.`
+      : '',
   }
 }
 
@@ -150,31 +161,27 @@ function getPhilippinesDateTime(date: Date) {
   return { dateText, timeText }
 }
 
-export function ManagementDashboard({ onStudentSignIn }: {
-  onStudentSignIn: (credentials: StudentSignInCredentials) => void
-}) {
+export function ManagementDashboard() {
   const [view, setView] = useState<View>('overview')
   const [teachers, setTeachers] = useState<Teacher[]>([])
   const [classrooms, setClassrooms] = useState<Classroom[]>([])
   const [students, setStudents] = useState<Student[]>([])
+  const [deleteBlocked, setDeleteBlocked] = useState('')
   const [currentTeacher, setCurrentTeacher] = useState<TeacherAccount | null>(null)
   const [loginClassroom, setLoginClassroom] = useState<LoginClassroom | null>(null)
-  const [springApiAvailable, setSpringApiAvailable] = useState(true)
-  const [springApiError, setSpringApiError] = useState('')
   const [activeForm, setActiveForm] = useState<ActiveForm>(null)
   const [formValues, setFormValues] = useState<FormValues>(emptyForm)
   const [now, setNow] = useState(() => new Date())
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [springWarning, setSpringWarning] = useState('')
   const [notice, setNotice] = useState('')
-  const [studentSignInCredentials, setStudentSignInCredentials] = useState<StudentSignInCredentials | null>(null)
   const dialogRef = useRef<HTMLDialogElement>(null)
 
   const loadData = async () => {
     setLoading(true)
     setError('')
-    setSpringApiError('')
     try {
       const data = await fetchManagementData()
       setCurrentTeacher(data.currentTeacher)
@@ -182,9 +189,7 @@ export function ManagementDashboard({ onStudentSignIn }: {
       setTeachers(data.teachers)
       setClassrooms(data.classrooms)
       setStudents(data.students)
-      setSpringApiAvailable(data.springApiAvailable)
-      setError(data.loadError)
-      setSpringApiError(data.springApiError)
+      setSpringWarning(data.springWarning)
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Could not load records.')
     } finally {
@@ -193,21 +198,7 @@ export function ManagementDashboard({ onStudentSignIn }: {
   }
 
   useEffect(() => {
-    void fetchManagementData()
-      .then((data) => {
-        setCurrentTeacher(data.currentTeacher)
-        setLoginClassroom(data.loginClassroom)
-        setTeachers(data.teachers)
-        setClassrooms(data.classrooms)
-        setStudents(data.students)
-        setSpringApiAvailable(data.springApiAvailable)
-        setError(data.loadError)
-        setSpringApiError(data.springApiError)
-      })
-      .catch((loadError: unknown) => {
-        setError(loadError instanceof Error ? loadError.message : 'Could not load records.')
-      })
-      .finally(() => setLoading(false))
+    void loadData()
     const clock = window.setInterval(() => setNow(new Date()), 1000)
     return () => window.clearInterval(clock)
   }, [])
@@ -221,7 +212,6 @@ export function ManagementDashboard({ onStudentSignIn }: {
   const openForm = (type: EntityType, record?: Teacher | Classroom | Student) => {
     setError('')
     setNotice('')
-    setStudentSignInCredentials(null)
     setActiveForm({ type, id: record?.id })
     if (!record) {
       setFormValues({
@@ -256,7 +246,6 @@ export function ManagementDashboard({ onStudentSignIn }: {
     setSaving(true)
     setError('')
     setNotice('')
-    setStudentSignInCredentials(null)
     const { type, id } = activeForm
     const path = `/${type === 'teacher' ? 'teachers' : `${type}s`}${id ? `/${id}` : ''}`
     let body: Record<string, string | number>
@@ -317,13 +306,7 @@ export function ManagementDashboard({ onStudentSignIn }: {
       }
       setActiveForm(null)
       if (type === 'student' && !id && loginClassroom) {
-        const credentials = {
-          joinCode: loginClassroom.joinCode,
-          name: formValues.name.trim(),
-          pin: formValues.pin,
-        }
-        setStudentSignInCredentials(credentials)
-        setNotice(`${credentials.name} was added successfully. Save the sign-in details; the PIN cannot be viewed again.`)
+        setNotice(`Student login created. Sign in with classroom code ${loginClassroom.joinCode}, name ${formValues.name.trim()}, and PIN ${formValues.pin}. Save these details; the PIN cannot be viewed again.`)
       } else if (type === 'student' && id && formValues.pin && loginClassroom) {
         setNotice(`Student updated. Sign in with classroom code ${loginClassroom.joinCode}, name ${formValues.name.trim()}, and the new PIN. Save the new PIN; it cannot be viewed again.`)
       } else {
@@ -339,13 +322,14 @@ export function ManagementDashboard({ onStudentSignIn }: {
   }
 
   const deleteRecord = async (type: EntityType, id: number, label: string) => {
-    const warning = type === 'teacher' || type === 'classroom'
-      ? `Delete ${label}? Its classroom and students may also be deleted. This cannot be undone.`
-      : `Delete ${label}? This cannot be undone.`
-    if (!window.confirm(warning)) return
     setError('')
     setNotice('')
-    setStudentSignInCredentials(null)
+    const reason = deleteBlockReason(type, id, { teachers, classrooms, students, currentTeacher })
+    if (reason) {
+      setDeleteBlocked(reason)
+      return
+    }
+    if (!window.confirm(`Delete ${label}? This cannot be undone.`)) return
     try {
       const path = `/${type === 'teacher' ? 'teachers' : `${type}s`}/${id}`
       if (type === 'student') {
@@ -356,7 +340,9 @@ export function ManagementDashboard({ onStudentSignIn }: {
       setNotice(`${type[0].toUpperCase()}${type.slice(1)} deleted.`)
       await loadData()
     } catch (deleteError) {
-      setError(deleteError instanceof Error ? deleteError.message : 'Could not delete this record.')
+      const message = deleteError instanceof Error ? deleteError.message : 'Could not delete this record.'
+      if (type !== 'student' && /remove|still|assigned|enrolled/i.test(message)) setDeleteBlocked(message)
+      else setError(message)
     }
   }
 
@@ -398,13 +384,13 @@ export function ManagementDashboard({ onStudentSignIn }: {
             <button
               className={view === section ? 'management-nav-item active' : 'management-nav-item'}
               key={section}
-              onClick={() => { setView(section); setActiveForm(null); setError(''); setNotice(''); setStudentSignInCredentials(null) }}
+              onClick={() => { setView(section); setActiveForm(null); setError(''); setNotice('') }}
               type="button"
               aria-current={view === section ? 'page' : undefined}
             >
               <span aria-hidden="true">{icon}</span>{label}
-              {section === 'teacher' && <small>{springApiAvailable ? teachers.length : '—'}</small>}
-              {section === 'classroom' && <small>{springApiAvailable ? classrooms.length : '—'}</small>}
+              {section === 'teacher' && <small>{teachers.length}</small>}
+              {section === 'classroom' && <small>{classrooms.length}</small>}
               {section === 'student' && <small>{students.length}</small>}
             </button>
           ))}
@@ -437,20 +423,17 @@ export function ManagementDashboard({ onStudentSignIn }: {
           </section>
 
           {error && <div className="management-alert error" role="alert">{error}</div>}
-          {springApiError && <div className="management-alert warning" role="status">{springApiError} Teacher and classroom directories use Spring Boot; student profiles use the separate AralLink API.</div>}
-          {notice && <div className="management-alert success" role="status">
-            <p>{notice}</p>
-            {studentSignInCredentials && <>
-              <p>Classroom code: <b>{studentSignInCredentials.joinCode}</b> · Student: <b>{studentSignInCredentials.name}</b> · PIN: <b>{studentSignInCredentials.pin}</b></p>
-              <button
-                className="management-primary"
-                type="button"
-                onClick={() => onStudentSignIn(studentSignInCredentials)}
-              >
-                Continue to student sign-in <span aria-hidden="true">→</span>
-              </button>
-            </>}
-          </div>}
+          {springWarning && <div className="management-alert warning" role="status">{springWarning}</div>}
+          {deleteBlocked && (
+            <div className="management-modal-backdrop" role="presentation" onClick={() => setDeleteBlocked('')}>
+              <div className="management-modal" role="alertdialog" aria-modal="true" aria-labelledby="delete-blocked-title" onClick={(event) => event.stopPropagation()}>
+                <h2 id="delete-blocked-title">This can’t be deleted yet</h2>
+                <p>{deleteBlocked}</p>
+                <button className="management-primary" type="button" autoFocus onClick={() => setDeleteBlocked('')}>Got it</button>
+              </div>
+            </div>
+          )}
+          {notice && <div className="management-alert success" role="status">{notice}</div>}
 
           {view === 'overview' ? (
             <>
@@ -475,8 +458,8 @@ export function ManagementDashboard({ onStudentSignIn }: {
               {loginClassroom && <ClassroomAccessCard classroom={loginClassroom} />}
 
               <section className="management-stat-grid" aria-label="Classroom totals">
-                <article className="management-stat-card teacher-stat"><span className="management-stat-icon">♙</span><small>TEACHERS</small><strong>{loading || !springApiAvailable ? '—' : teachers.length}</strong><p>Classroom guides</p></article>
-                <article className="management-stat-card classroom-stat"><span className="management-stat-icon">▤</span><small>CLASSROOMS</small><strong>{loading || !springApiAvailable ? '—' : classrooms.length}</strong><p>Learning spaces</p></article>
+                <article className="management-stat-card teacher-stat"><span className="management-stat-icon">♙</span><small>TEACHERS</small><strong>{loading ? '—' : teachers.length}</strong><p>Classroom guides</p></article>
+                <article className="management-stat-card classroom-stat"><span className="management-stat-icon">▤</span><small>CLASSROOMS</small><strong>{loading ? '—' : classrooms.length}</strong><p>Learning spaces</p></article>
                 <article className="management-stat-card student-stat"><span className="management-stat-icon">♧</span><small>STUDENTS</small><strong>{loading ? '—' : students.length}</strong><p>Curious learners</p></article>
               </section>
 
@@ -492,21 +475,17 @@ export function ManagementDashboard({ onStudentSignIn }: {
             <section className="management-panel entity-panel">
               <div className="management-panel-heading">
                 <div><span className="management-eyebrow">RECORDS</span><h2>{view === 'teacher' ? 'Teacher directory' : view === 'classroom' ? 'Classroom directory' : 'Student roster'}</h2></div>
-                <button className="management-primary" type="button" disabled={view !== 'student' && !springApiAvailable} onClick={() => openForm(view)}>＋ Add {view}</button>
+                <button className="management-primary" type="button" onClick={() => openForm(view)}>＋ Add {view}</button>
               </div>
-              {view === 'teacher' && (springApiAvailable
-              ? <TeacherTable teachers={teachers} loading={loading} onEdit={(teacher) => openForm('teacher', teacher)} onDelete={(teacher) => void deleteRecord('teacher', teacher.id, teacher.name)} />
-              : <SpringBootUnavailable />)}
-              {view === 'classroom' && (springApiAvailable
-              ? <ClassroomTable classrooms={classrooms} loading={loading} onEdit={(classroom) => openForm('classroom', classroom)} onDelete={(classroom) => void deleteRecord('classroom', classroom.id, classroom.name)} />
-              : <SpringBootUnavailable />)}
+              {view === 'teacher' && <TeacherTable teachers={teachers} loading={loading} onEdit={(teacher) => openForm('teacher', teacher)} onDelete={(teacher) => void deleteRecord('teacher', teacher.id, teacher.name)} />}
+              {view === 'classroom' && <ClassroomTable classrooms={classrooms} loading={loading} onEdit={(classroom) => openForm('classroom', classroom)} onDelete={(classroom) => void deleteRecord('classroom', classroom.id, classroom.name)} />}
               {view === 'student' && loginClassroom && <ClassroomAccessCard classroom={loginClassroom} />}
               {view === 'student' && <StudentTable students={students} loading={loading} onEdit={(student) => openForm('student', student)} onDelete={(student) => void deleteRecord('student', student.id, student.name)} />}
             </section>
           )}
 
           {loading && <p className="management-loading" role="status">Loading your records…</p>}
-          {!loading && currentTeacher && <button className="management-refresh" type="button" onClick={() => void loadData()}>Refresh records</button>}
+          {!loading && !error && <button className="management-refresh" type="button" onClick={() => void loadData()}>Refresh records</button>}
         </div>
       </section>
 
@@ -587,18 +566,10 @@ function ClassroomAccessCard({ classroom }: { classroom: LoginClassroom }) {
         <span>CLASSROOM CODE</span>
         <b>{classroom.joinCode}</b>
       </div>
-      <button className="management-secondary" type="button" onClick={() => void copyJoinCode}>{copied ? 'Copied' : 'Copy code'}</button>
+      <button className="management-secondary" type="button" onClick={() => void copyJoinCode()}>{copied ? 'Copied' : 'Copy code'}</button>
       {copyError && <small className="management-copy-error" role="status">{copyError}</small>}
     </section>
   )
-}
-
-function SpringBootUnavailable() {
-  return <div className="management-empty" role="status">
-    <span aria-hidden="true">!</span>
-    <b>Spring Boot records are unavailable</b>
-    <p>Start the backend with <code>mvn -f backend\pom.xml spring-boot:run</code>, then refresh records.</p>
-  </div>
 }
 
 function EmptyTable({ label, loading }: { label: string; loading: boolean }) {

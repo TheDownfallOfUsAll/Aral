@@ -136,16 +136,34 @@ const getStudentSession = async (request, db) => {
   return result.rows[0] ?? null
 }
 
-const checkStudentLoginRate = (request) => {
-  const address = request.headers['x-forwarded-for']?.split(',')[0]?.trim()
-    ?? request.socket?.remoteAddress
-    ?? 'unknown'
+// Only FAILED sign-ins count towards the limits. Counting successful ones locked a whole class out once ten
+// students had signed in from the same school network address within fifteen minutes.
+const studentLoginWindow = 15 * 60 * 1000
+const studentLoginAddressLimit = 30 // failed attempts per network address
+const studentLoginIdentityLimit = 10 // failed attempts for one classroom code + student name
+
+const clientAddress = (request) =>
+  request.headers['x-forwarded-for']?.split(',')[0]?.trim() ?? request.socket?.remoteAddress ?? 'unknown'
+
+const recentStudentLoginFailures = (key, now = Date.now()) => {
+  const recent = (studentLoginAttempts.get(key) ?? []).filter((time) => now - time < studentLoginWindow)
+  if (recent.length > 0) studentLoginAttempts.set(key, recent)
+  else studentLoginAttempts.delete(key)
+  return recent
+}
+
+const isStudentLoginLimited = (address, identity) =>
+  recentStudentLoginFailures(`address:${address}`).length >= studentLoginAddressLimit ||
+  recentStudentLoginFailures(`student:${identity}`).length >= studentLoginIdentityLimit
+
+const recordStudentLoginFailure = (address, identity) => {
   const now = Date.now()
-  const recent = (studentLoginAttempts.get(address) ?? []).filter((time) => now - time < 15 * 60 * 1000)
-  if (recent.length >= 10) return false
-  recent.push(now)
-  studentLoginAttempts.set(address, recent)
-  return true
+  if (studentLoginAttempts.size > 5_000) {
+    for (const key of [...studentLoginAttempts.keys()]) recentStudentLoginFailures(key, now)
+  }
+  for (const key of [`address:${address}`, `student:${identity}`]) {
+    studentLoginAttempts.set(key, [...recentStudentLoginFailures(key, now), now])
+  }
 }
 
 const readJson = async (request) => {
@@ -204,6 +222,18 @@ const ensureClassroom = async (db, userId) => {
   })
   if (!access.rows[0]) throw new Error('Could not create a classroom sign-in code.')
   return { ...classroom, joinCode: access.rows[0].join_code }
+}
+
+// Student names are compared without regard to capital letters, accents typed in a different form (for example
+// "n" + a combining tilde vs. a single "ñ"), or extra spaces. SQLite's NOCASE only folds plain English letters, so
+// "NIÑO" never matched "Niño" and children with such names could not sign in.
+const normalizeStudentName = (name) => name.normalize('NFC').trim().replace(/\s+/g, ' ')
+const studentNameKey = (name) => normalizeStudentName(name).toLowerCase()
+
+const studentNameTaken = async (db, classroomId, name, exceptStudentId = null) => {
+  const key = studentNameKey(name)
+  const result = await db.execute({ sql: 'SELECT id, name FROM students WHERE classroom_id = ?', args: [classroomId] })
+  return result.rows.some((row) => Number(row.id) !== exceptStudentId && studentNameKey(String(row.name)) === key)
 }
 
 const getOwnedStudent = async (db, classroomId, studentId) => {
@@ -343,31 +373,34 @@ export const handleLearningApi = async (request, response, db, pathname, searchP
 
   if (request.method === 'POST' && pathname === '/api/learning/students') {
     const input = await readJson(request)
-    if (typeof input.name !== 'string' || input.name.trim().length < 1 || input.name.trim().length > 80) {
+    const name = typeof input.name === 'string' ? normalizeStudentName(input.name) : ''
+    if (name.length < 1 || name.length > 80) {
       return json(response, 400, { error: 'Enter a student name (up to 80 characters).' })
     }
     if (typeof input.pin !== 'string' || !/^\d{4,8}$/.test(input.pin)) {
       return json(response, 400, { error: 'Set a student PIN containing 4 to 8 digits.' })
     }
-    const duplicate = await db.execute({
-      sql: 'SELECT id FROM students WHERE classroom_id = ? AND name = ? COLLATE NOCASE',
-      args: [classroom.id, input.name.trim()],
-    })
-    if (duplicate.rows[0]) return json(response, 409, { error: 'A student with this name is already in the classroom.' })
+    if (await studentNameTaken(db, classroom.id, name)) {
+      return json(response, 409, { error: 'A student with this name is already in the classroom.' })
+    }
     const created = await db.execute({
       sql: 'INSERT INTO students (classroom_id, name, grade, created_at) VALUES (?, ?, ?, ?)',
-      args: [classroom.id, input.name.trim(), 1, Date.now()],
+      args: [classroom.id, name, 1, Date.now()],
     })
     const studentId = Number(created.lastInsertRowid)
-    const pinSalt = randomBytes(16)
-    const pinHash = await scrypt(input.pin, pinSalt, 64)
-    await db.execute({
-      sql: 'INSERT INTO student_credentials (student_id, pin_hash, pin_salt) VALUES (?, ?, ?)',
-      args: [studentId, pinHash, pinSalt],
-    })
-    return json(response, 201, {
-      student: { id: studentId, name: input.name.trim(), grade: 1 },
-    })
+    try {
+      const pinSalt = randomBytes(16)
+      const pinHash = await scrypt(input.pin, pinSalt, 64)
+      await db.execute({
+        sql: 'INSERT INTO student_credentials (student_id, pin_hash, pin_salt) VALUES (?, ?, ?)',
+        args: [studentId, pinHash, pinSalt],
+      })
+    } catch (error) {
+      // Never leave a student on the roster who has no PIN: they would appear in the admin page but could not sign in.
+      await db.execute({ sql: 'DELETE FROM students WHERE id = ?', args: [studentId] })
+      throw error
+    }
+    return json(response, 201, { student: { id: studentId, name, grade: 1 } })
   }
 
   const studentMatch = pathname.match(/^\/api\/learning\/students\/(\d+)$/)
@@ -375,15 +408,13 @@ export const handleLearningApi = async (request, response, db, pathname, searchP
     const student = await getOwnedStudent(db, classroom.id, Number(studentMatch[1]))
     if (!student) return json(response, 404, { error: 'Student not found.' })
     const input = await readJson(request)
-    if (typeof input.name !== 'string' || input.name.trim().length < 1 || input.name.trim().length > 80) {
+    const name = typeof input.name === 'string' ? normalizeStudentName(input.name) : ''
+    if (name.length < 1 || name.length > 80) {
       return json(response, 400, { error: 'Enter a student name (up to 80 characters).' })
     }
-    const name = input.name.trim()
-    const duplicate = await db.execute({
-      sql: 'SELECT id FROM students WHERE classroom_id = ? AND name = ? COLLATE NOCASE AND id != ?',
-      args: [classroom.id, name, student.id],
-    })
-    if (duplicate.rows[0]) return json(response, 409, { error: 'A student with this name is already in the classroom.' })
+    if (await studentNameTaken(db, classroom.id, name, Number(student.id))) {
+      return json(response, 409, { error: 'A student with this name is already in the classroom.' })
+    }
     await db.execute({
       sql: 'UPDATE students SET name = ? WHERE id = ? AND classroom_id = ?',
       args: [name, student.id, classroom.id],
@@ -645,14 +676,19 @@ export const handleLearningApi = async (request, response, db, pathname, searchP
 
 export const handleStudentLogin = async (request, response, db) => {
   if (request.method !== 'POST') return json(response, 405, { error: 'Method not allowed.' })
-  if (!checkStudentLoginRate(request)) {
-    return json(response, 429, { error: 'Too many student sign-in attempts. Please try again later.' })
-  }
   const input = await readJson(request)
   const joinCode = typeof input.joinCode === 'string' ? input.joinCode.trim().toUpperCase() : ''
-  const name = typeof input.name === 'string' ? input.name.trim() : ''
+  const name = typeof input.name === 'string' ? normalizeStudentName(input.name) : ''
   const pin = input.pin
-  const invalidResponse = () => json(response, 401, { error: 'Classroom code, student name, or PIN is incorrect.' })
+  const address = clientAddress(request)
+  const identity = `${joinCode}:${studentNameKey(name)}`
+  if (isStudentLoginLimited(address, identity)) {
+    return json(response, 429, { error: 'Too many student sign-in attempts. Please try again later.' })
+  }
+  const invalidResponse = () => {
+    recordStudentLoginFailure(address, identity)
+    return json(response, 401, { error: 'Classroom code, student name, or PIN is incorrect.' })
+  }
   if (!/^[A-F0-9]{8}$/.test(joinCode) || !name || name.length > 80 || typeof pin !== 'string' || !/^\d{4,8}$/.test(pin)) {
     return invalidResponse()
   }
@@ -663,15 +699,17 @@ export const handleStudentLogin = async (request, response, db) => {
       JOIN classrooms ON classrooms.id = classroom_access.classroom_id
       JOIN students ON students.classroom_id = classrooms.id
       JOIN student_credentials ON student_credentials.student_id = students.id
-      WHERE classroom_access.join_code = ? AND students.name = ? COLLATE NOCASE`,
-    args: [joinCode, name],
+      WHERE classroom_access.join_code = ?`,
+    args: [joinCode],
   })
-  const student = lookup.rows[0]
+  const key = studentNameKey(name)
+  const student = lookup.rows.find((row) => studentNameKey(String(row.name)) === key)
   const salt = student?.pin_salt ? Buffer.from(student.pin_salt) : Buffer.alloc(16)
   const expected = student?.pin_hash ? Buffer.from(student.pin_hash) : Buffer.alloc(64)
   const actual = await scrypt(pin, salt, 64)
   if (!student || !timingSafeEqual(expected, actual)) return invalidResponse()
 
+  studentLoginAttempts.delete(`student:${identity}`)
   const token = randomBytes(32).toString('base64url')
   const expiresAt = Date.now() + studentSessionDuration * 1000
   await db.execute({ sql: 'DELETE FROM student_sessions WHERE expires_at <= ?', args: [Date.now()] })
@@ -784,6 +822,7 @@ export const handleStudentApi = async (request, response, db, pathname) => {
     }
     const correctCount = questionSet.reduce((sum, question, index) => sum + (input.answers[index] === question.answer ? 1 : 0), 0)
     const completedAt = Date.now()
+    const classroomId = Number(student.classroom_id)
     await db.execute({
       sql: `INSERT INTO practice_sessions (student_id, activity_id, correct_count, question_count, duration_seconds, created_at)
         VALUES (?, ?, ?, ?, ?, ?)`,
@@ -805,7 +844,6 @@ export const handleStudentApi = async (request, response, db, pathname) => {
         await addNotification(db, classroomId, Number(student.id), 'lesson-complete', 'A lesson is complete', `${student.name} completed ${lesson.title}.`, completedAt)
       }
     }
-    const classroomId = Number(student.classroom_id)
     await addNotification(db, classroomId, Number(student.id), 'practice-complete', 'Practice session complete', `${student.name} finished a practice session.`, completedAt)
     const total = await db.execute({ sql: 'SELECT COUNT(*) AS count FROM practice_sessions WHERE student_id = ?', args: [student.id] })
     if (Number(total.rows[0].count) >= 5) {

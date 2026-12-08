@@ -151,15 +151,12 @@ coursework API. Those records use the Spring Boot SQLite database and are not
 AralLink sign-in accounts or the login classroom used by the student roster.
 
 During Vite development, `/spring-api` is proxied to the Spring Boot API at
-`http://127.0.0.1:8080` by default, matching the Spring Boot backend's
-configured port and keeping the existing Node `/api` routes unchanged. The
-Node-backed student roster remains available if Spring Boot is offline; the
-Teachers and Classrooms directories require Spring Boot. Run both servers to
-use every management section. If Spring Boot is running on another port, set
-the target before starting Vite. For example, to use port 8081:
+`http://127.0.0.1:8081` by default, keeping the existing Node `/api` routes
+unchanged. If Spring Boot is running on another port, set the target before
+starting Vite. For example, to use port 8080:
 
 ```powershell
-$env:VITE_SPRING_API_TARGET = "http://127.0.0.1:8081"
+$env:VITE_SPRING_API_TARGET = "http://127.0.0.1:8080"
 npm run dev
 ```
 
@@ -172,3 +169,28 @@ Student sign-in uses `POST /api/student/login` with `{ "joinCode": "CLASSCODE", 
 Teacher passwords are stored as scrypt hashes. Session tokens are random, expiring values stored as hashes in SQLite and sent in HTTP-only, same-site cookies. Names and email addresses entered for accounts are stored in the database. Use test data for local development and protect database backups and deployment credentials.
 
 The standalone Spring Boot coursework API in [`backend/README.md`](backend/README.md) uses a separate database. `npm run dev` starts the Node API and frontend; start Spring Boot separately. The management page loads both APIs, so both servers must be running. The Vite proxy is for local development and preview; the production Node server does not automatically proxy requests to Spring Boot.
+
+## Student sign-in and the admin page: how it works
+
+- Students are created in the **admin page** (`/management`) and saved with the AralLink Node server, the same place
+  student sign-in reads from. Teachers and classrooms on that page come from the separate Spring Boot API.
+- The student roster loads even when Spring Boot is not running; the page then shows a warning for teachers and
+  classrooms only.
+- A student signs in with the classroom code, their name and their PIN. Names are matched without regard to capital
+  letters, extra spaces, or how an accent such as the tilde in a name like Niño was typed.
+- Only **failed** sign-ins are limited: 10 wrong tries for one student name, or 30 from one network address, in
+  15 minutes. Successful sign-ins never count, so a whole class can sign in from one school network.
+- To reset a forgotten PIN, edit the student in the admin page and enter a new PIN.
+
+
+## Deleting classrooms and teachers
+
+A classroom that still has students enrolled cannot be deleted, and a teacher who is still assigned to a classroom cannot be deleted.
+Spring Boot answers `409 Conflict` with a message such as "Remove the students first, then delete the classroom." and the
+admin page (`/management`) shows it in a "This can't be deleted yet" prompt. Delete in this order: students, then the classroom, then the teacher.
+
+## Mobile app (Android)
+
+The Kotlin Android Studio project lives in `android/`. Open that folder in Android Studio. It signs students in through the same
+AralLink server (`/api/student/*`) as the website, so students created in the admin page can log in on the phone with the classroom code, name and PIN.
+The debug build talks to `http://10.0.2.2:3001` (the emulator's name for your computer). See `android/README.md`.

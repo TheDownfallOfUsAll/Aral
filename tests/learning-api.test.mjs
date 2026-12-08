@@ -44,14 +44,14 @@ const createResponse = () => ({
   },
 })
 
-const createRequest = (method, body, cookie) => {
+const createRequest = (method, body, cookie, address = '127.0.0.1') => {
   const request = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body))])
   request.method = method
   request.headers = {
     ...(body === undefined ? {} : { 'content-type': 'application/json' }),
     ...(cookie ? { cookie } : {}),
   }
-  request.socket = { remoteAddress: '127.0.0.1' }
+  request.socket = { remoteAddress: address }
   return request
 }
 
@@ -63,8 +63,8 @@ const callApi = async (db, userId, method, pathname, body) => {
   return response
 }
 
-const callStudentLogin = async (db, body) => {
-  const request = createRequest('POST', body)
+const callStudentLogin = async (db, body, address) => {
+  const request = createRequest('POST', body, undefined, address)
   const response = createResponse()
   await handleStudentLogin(request, response, db)
   return response
@@ -351,6 +351,150 @@ describe('learning API', () => {
 
       const notifications = await callApi(db, 1, 'GET', '/api/learning/notifications')
       assert.equal(notifications.body.notifications.filter(({ type }) => type === 'badge-earned').length, 1)
+    } finally {
+      database.close()
+    }
+  })
+
+  it('lets a student created by the teacher sign in however the name is typed', async () => {
+    const { database, db } = await createHarness()
+    try {
+      const joinCode = (await callApi(db, 1, 'GET', '/api/learning/classroom')).body.classroom.joinCode
+      const nino = 'Ni\u00f1o Pe\u00f1a'
+      const added = await callApi(db, 1, 'POST', '/api/learning/students', { name: `  ${nino.normalize('NFD')}  `, pin: '1234' })
+      assert.equal(added.statusCode, 201)
+      assert.equal(added.body.student.name, nino)
+      assert.equal((await callApi(db, 1, 'POST', '/api/learning/students', { name: 'Ana    Reyes', pin: '0042' })).statusCode, 201)
+
+      const names = (await callApi(db, 1, 'GET', '/api/learning/classroom')).body.students.map(({ name }) => name)
+      assert.deepEqual(new Set(names), new Set([nino, 'Ana Reyes']))
+
+      for (const typed of [nino, nino.toUpperCase(), nino.toLowerCase(), nino.normalize('NFD'), ' Ni\u00f1o   Pe\u00f1a ']) {
+        const result = await callStudentLogin(db, { joinCode, name: typed, pin: '1234' }, '10.1.0.1')
+        assert.equal(result.statusCode, 200, `signing in as ${JSON.stringify(typed)}`)
+        assert.equal(result.body.student.name, nino)
+      }
+      const lowerCode = await callStudentLogin(db, { joinCode: joinCode.toLowerCase(), name: 'ana reyes', pin: '0042' }, '10.1.0.1')
+      assert.equal(lowerCode.statusCode, 200)
+    } finally {
+      database.close()
+    }
+  })
+
+  it('treats names that differ only by capitals, accent form, or spaces as the same student', async () => {
+    const { database, db } = await createHarness()
+    try {
+      assert.equal((await callApi(db, 1, 'POST', '/api/learning/students', { name: 'Ni\u00f1o Pe\u00f1a', pin: '1234' })).statusCode, 201)
+      assert.equal((await callApi(db, 1, 'POST', '/api/learning/students', { name: 'NI\u00d1O  PE\u00d1A', pin: '5678' })).statusCode, 409)
+      const ana = await callApi(db, 1, 'POST', '/api/learning/students', { name: 'Ana', pin: '1234' })
+      assert.equal(ana.statusCode, 201)
+      const rename = await callApi(db, 1, 'PUT', `/api/learning/students/${ana.body.student.id}`, { name: 'ni\u00f1o pe\u00f1a' })
+      assert.equal(rename.statusCode, 409)
+    } finally {
+      database.close()
+    }
+  })
+
+  it('does not count successful sign-ins, so a whole class can sign in from one address', async () => {
+    const { database, db } = await createHarness()
+    try {
+      const joinCode = (await callApi(db, 1, 'GET', '/api/learning/classroom')).body.classroom.joinCode
+      for (let number = 1; number <= 12; number += 1) {
+        const created = await callApi(db, 1, 'POST', '/api/learning/students', { name: `Student ${number}`, pin: '1234' })
+        assert.equal(created.statusCode, 201)
+      }
+      for (let number = 1; number <= 12; number += 1) {
+        const login = await callStudentLogin(db, { joinCode, name: `Student ${number}`, pin: '1234' }, '10.2.0.1')
+        assert.equal(login.statusCode, 200, `student ${number} should be able to sign in`)
+      }
+    } finally {
+      database.close()
+    }
+  })
+
+  it('limits repeated wrong PINs for one student without locking out classmates', async () => {
+    const { database, db } = await createHarness()
+    try {
+      const joinCode = (await callApi(db, 1, 'GET', '/api/learning/classroom')).body.classroom.joinCode
+      await callApi(db, 1, 'POST', '/api/learning/students', { name: 'Sam Lee', pin: '5482' })
+      await callApi(db, 1, 'POST', '/api/learning/students', { name: 'Mia Chen', pin: '1739' })
+      for (let attempt = 1; attempt <= 10; attempt += 1) {
+        const wrong = await callStudentLogin(db, { joinCode, name: 'Sam Lee', pin: '0000' }, '10.3.0.1')
+        assert.equal(wrong.statusCode, 401)
+      }
+      const locked = await callStudentLogin(db, { joinCode, name: 'Sam Lee', pin: '5482' }, '10.3.0.1')
+      assert.equal(locked.statusCode, 429)
+      const classmate = await callStudentLogin(db, { joinCode, name: 'Mia Chen', pin: '1739' }, '10.3.0.1')
+      assert.equal(classmate.statusCode, 200)
+    } finally {
+      database.close()
+    }
+  })
+
+  it('saves a first perfect lesson attempt and notifies the teacher', async () => {
+    const { database, db } = await createHarness()
+    try {
+      const joinCode = (await callApi(db, 1, 'GET', '/api/learning/classroom')).body.classroom.joinCode
+      await callApi(db, 1, 'POST', '/api/learning/students', { name: 'Sam Lee', pin: '5482' })
+      const login = await callStudentLogin(db, { joinCode, name: 'Sam Lee', pin: '5482' }, '10.4.0.1')
+      const cookie = login.headers['Set-Cookie'].split(';')[0]
+
+      const perfect = await callStudentApi(db, 'POST', '/api/student/practice', cookie, { activityId: 'adding-within-10', answers: [7] })
+      assert.equal(perfect.statusCode, 201)
+      assert.equal(perfect.body.correctCount, 1)
+
+      const lessons = await callStudentApi(db, 'GET', '/api/student/lessons', cookie)
+      assert.equal(lessons.body.lessons[0].progress, 100)
+      const types = (await callApi(db, 1, 'GET', '/api/learning/notifications')).body.notifications.map(({ type }) => type)
+      assert.ok(types.includes('lesson-complete'))
+      assert.ok(types.includes('practice-complete'))
+    } finally {
+      database.close()
+    }
+  })
+
+  it('lets the teacher reset a PIN and delete a student who already has practice history', async () => {
+    const { database, db } = await createHarness()
+    try {
+      const joinCode = (await callApi(db, 1, 'GET', '/api/learning/classroom')).body.classroom.joinCode
+      const created = await callApi(db, 1, 'POST', '/api/learning/students', { name: 'Sam Lee', pin: '5482' })
+      const id = created.body.student.id
+      const first = await callStudentLogin(db, { joinCode, name: 'Sam Lee', pin: '5482' }, '10.5.0.1')
+      const cookie = first.headers['Set-Cookie'].split(';')[0]
+      await callStudentApi(db, 'POST', '/api/student/practice', cookie, { activityId: 'adding-within-10', answers: [7] })
+
+      assert.equal((await callApi(db, 1, 'PUT', `/api/learning/students/${id}/pin`, { pin: '9021' })).statusCode, 200)
+      assert.equal((await callStudentLogin(db, { joinCode, name: 'Sam Lee', pin: '5482' }, '10.5.0.1')).statusCode, 401)
+      assert.equal((await callStudentLogin(db, { joinCode, name: 'Sam Lee', pin: '9021' }, '10.5.0.1')).statusCode, 200)
+
+      assert.equal((await callApi(db, 1, 'DELETE', `/api/learning/students/${id}`)).statusCode, 200)
+      assert.equal((await callApi(db, 1, 'GET', '/api/learning/classroom')).body.students.length, 0)
+      assert.equal((await callStudentLogin(db, { joinCode, name: 'Sam Lee', pin: '9021' }, '10.5.0.1')).statusCode, 401)
+      assert.equal((await callApi(db, 1, 'POST', '/api/learning/students', { name: 'Sam Lee', pin: '1111' })).statusCode, 201)
+    } finally {
+      database.close()
+    }
+  })
+
+  it('does not leave a student without a PIN behind when saving the PIN fails', async () => {
+    const { database, db } = await createHarness()
+    try {
+      const failing = {
+        execute: (query) => /INSERT INTO student_credentials/.test(query.sql)
+          ? Promise.reject(new Error('The database is unavailable.'))
+          : db.execute(query),
+      }
+      let status = 'threw'
+      try {
+        status = (await callApi(failing, 1, 'POST', '/api/learning/students', { name: 'Sam Lee', pin: '5482' })).statusCode
+      } catch {
+        // an unexpected error is acceptable here; what matters is that nothing half-created remains
+      }
+      assert.notEqual(status, 201)
+      const roster = await callApi(db, 1, 'GET', '/api/learning/classroom')
+      assert.equal(roster.body.students.length, 0)
+      const retry = await callApi(db, 1, 'POST', '/api/learning/students', { name: 'Sam Lee', pin: '5482' })
+      assert.equal(retry.statusCode, 201)
     } finally {
       database.close()
     }

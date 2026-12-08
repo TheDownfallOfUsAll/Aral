@@ -6,4 +6,8 @@ import org.springframework.data.jpa.repository.JpaRepository;
 
 public interface StudentRepository extends JpaRepository<StudentEntity, Integer> {
     List<StudentEntity> findAllByClassroom_IdOrderById(int classroomId);
+
+    long countByClassroom_Id(int classroomId);
+
+    long countByClassroom_Owner_Id(int ownerId);
 }

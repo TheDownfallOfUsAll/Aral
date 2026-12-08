@@ -815,17 +815,18 @@
   color: #a15146;
 }
 
+.management-alert.warning {
+  margin-bottom: 13px;
+  border-color: #f0dfb4;
+  background: #fff9e8;
+  color: #8a6a1b;
+}
+
 .management-alert.success {
   margin-bottom: 13px;
   border-color: #d7e9d8;
   background: #f1f8f0;
   color: #557a59;
-}
-
-.management-alert.warning {
-  border-color: #ead9a8;
-  background: #fff9e8;
-  color: #80621f;
 }
 
 .management-form .management-alert {
@@ -1115,4 +1116,34 @@
     scroll-behavior: auto !important;
     transition-duration: .01ms !important;
   }
+}
+
+.management-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgba(20, 24, 40, 0.45);
+}
+
+.management-modal {
+  width: min(28rem, 100%);
+  display: grid;
+  gap: 0.9rem;
+  padding: 1.5rem;
+  border-radius: 1rem;
+  background: #fff;
+  box-shadow: 0 20px 50px rgba(20, 24, 40, 0.3);
+}
+
+.management-modal h2 {
+  margin: 0;
+  font-size: 1.2rem;
+}
+
+.management-modal p {
+  margin: 0;
+  line-height: 1.5;
 }
