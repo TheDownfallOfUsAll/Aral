@@ -12,6 +12,7 @@ type Classroom = {
   owner: { id: number; name: string; email: string }
 }
 type LoginClassroom = { id: number; name: string; grade: number; joinCode: string }
+type StudentSignInCredentials = { joinCode: string; name: string; pin: string }
 type Student = {
   id: number
   name: string
@@ -149,7 +150,9 @@ function getPhilippinesDateTime(date: Date) {
   return { dateText, timeText }
 }
 
-export function ManagementDashboard() {
+export function ManagementDashboard({ onStudentSignIn }: {
+  onStudentSignIn: (credentials: StudentSignInCredentials) => void
+}) {
   const [view, setView] = useState<View>('overview')
   const [teachers, setTeachers] = useState<Teacher[]>([])
   const [classrooms, setClassrooms] = useState<Classroom[]>([])
@@ -165,6 +168,7 @@ export function ManagementDashboard() {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [studentSignInCredentials, setStudentSignInCredentials] = useState<StudentSignInCredentials | null>(null)
   const dialogRef = useRef<HTMLDialogElement>(null)
 
   const loadData = async () => {
@@ -217,6 +221,7 @@ export function ManagementDashboard() {
   const openForm = (type: EntityType, record?: Teacher | Classroom | Student) => {
     setError('')
     setNotice('')
+    setStudentSignInCredentials(null)
     setActiveForm({ type, id: record?.id })
     if (!record) {
       setFormValues({
@@ -251,6 +256,7 @@ export function ManagementDashboard() {
     setSaving(true)
     setError('')
     setNotice('')
+    setStudentSignInCredentials(null)
     const { type, id } = activeForm
     const path = `/${type === 'teacher' ? 'teachers' : `${type}s`}${id ? `/${id}` : ''}`
     let body: Record<string, string | number>
@@ -311,7 +317,13 @@ export function ManagementDashboard() {
       }
       setActiveForm(null)
       if (type === 'student' && !id && loginClassroom) {
-        setNotice(`Student login created. Sign in with classroom code ${loginClassroom.joinCode}, name ${formValues.name.trim()}, and PIN ${formValues.pin}. Save these details; the PIN cannot be viewed again.`)
+        const credentials = {
+          joinCode: loginClassroom.joinCode,
+          name: formValues.name.trim(),
+          pin: formValues.pin,
+        }
+        setStudentSignInCredentials(credentials)
+        setNotice(`${credentials.name} was added successfully. Save the sign-in details; the PIN cannot be viewed again.`)
       } else if (type === 'student' && id && formValues.pin && loginClassroom) {
         setNotice(`Student updated. Sign in with classroom code ${loginClassroom.joinCode}, name ${formValues.name.trim()}, and the new PIN. Save the new PIN; it cannot be viewed again.`)
       } else {
@@ -333,6 +345,7 @@ export function ManagementDashboard() {
     if (!window.confirm(warning)) return
     setError('')
     setNotice('')
+    setStudentSignInCredentials(null)
     try {
       const path = `/${type === 'teacher' ? 'teachers' : `${type}s`}/${id}`
       if (type === 'student') {
@@ -385,7 +398,7 @@ export function ManagementDashboard() {
             <button
               className={view === section ? 'management-nav-item active' : 'management-nav-item'}
               key={section}
-              onClick={() => { setView(section); setActiveForm(null); setError(''); setNotice('') }}
+              onClick={() => { setView(section); setActiveForm(null); setError(''); setNotice(''); setStudentSignInCredentials(null) }}
               type="button"
               aria-current={view === section ? 'page' : undefined}
             >
@@ -425,7 +438,19 @@ export function ManagementDashboard() {
 
           {error && <div className="management-alert error" role="alert">{error}</div>}
           {springApiError && <div className="management-alert warning" role="status">{springApiError} Teacher and classroom directories use Spring Boot; student profiles use the separate AralLink API.</div>}
-          {notice && <div className="management-alert success" role="status">{notice}</div>}
+          {notice && <div className="management-alert success" role="status">
+            <p>{notice}</p>
+            {studentSignInCredentials && <>
+              <p>Classroom code: <b>{studentSignInCredentials.joinCode}</b> · Student: <b>{studentSignInCredentials.name}</b> · PIN: <b>{studentSignInCredentials.pin}</b></p>
+              <button
+                className="management-primary"
+                type="button"
+                onClick={() => onStudentSignIn(studentSignInCredentials)}
+              >
+                Continue to student sign-in <span aria-hidden="true">→</span>
+              </button>
+            </>}
+          </div>}
 
           {view === 'overview' ? (
             <>

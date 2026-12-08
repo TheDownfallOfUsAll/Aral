@@ -116,9 +116,13 @@ function App() {
     try {
       const response = await fetch('/api/logout', { method: 'POST' })
       if (!response.ok) throw new Error('Teacher sign out failed.')
+      if (window.location.pathname === '/management') {
+        window.history.replaceState(null, '', '/')
+      }
       setAuthNotice('')
       setStudentSignInPrefill(credentials)
       setUser(null)
+      setCheckingSession(false)
     } catch {
       window.alert('Unable to open student sign-in right now. Please check that the app server is running.')
     }
@@ -145,7 +149,9 @@ function App() {
     setUser(updatedUser)
   }
 
-  if (window.location.pathname === '/management') return <ManagementDashboard />
+  if (window.location.pathname === '/management' && !studentSignInPrefill) {
+    return <ManagementDashboard onStudentSignIn={continueAsStudent} />
+  }
   if (checkingSession) return <main className="auth-loading" aria-label="Loading your account"><span /></main>
   if (student) return <StudentDashboard student={student} onSignOut={signOutStudent} />
   if (user) return <LearningDashboard user={user} onUserUpdated={updateUser} onSwitchAccount={switchAccount} onSignOut={signOut} onStudentSignIn={continueAsStudent} />
